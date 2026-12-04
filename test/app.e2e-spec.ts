@@ -287,6 +287,26 @@ describe('InstantPainel API (e2e)', () => {
         page('bella', { title: 'Bella Napoli', users: [users.client.email] }),
       )
       .expect(200);
+    // ...but not change who has access (the owner's call), and the list says so
+    await request(http)
+      .put('/pages/bella')
+      .set(as('client'))
+      .send(page('bella', { title: 'Bella Napoli', users: [] }))
+      .expect(403);
+    const shared = await request(http)
+      .get('/pages')
+      .set(as('client'))
+      .expect(200);
+    expect(
+      shared.body.items.find((p: { slug: string }) => p.slug === 'bella'),
+    ).toMatchObject({ canManageAccess: false });
+    const own = await request(http)
+      .get('/pages')
+      .set(as('reseller'))
+      .expect(200);
+    expect(
+      own.body.items.find((p: { slug: string }) => p.slug === 'bella'),
+    ).toMatchObject({ canManageAccess: true });
     await request(http).delete('/pages/bella').set(as('client')).expect(403);
 
     const pub = await request(http).get('/public/pages/bella').expect(200);
@@ -576,6 +596,17 @@ describe('InstantPainel API (e2e)', () => {
       (await request(http).get(`/products/${p1}`).set(as('client')).expect(200))
         .body.users,
     ).toEqual([users.reseller.email, users.client.email]);
+    // Shared user edits the product but can't change its access list
+    await request(http)
+      .patch(`/products/${p1}`)
+      .set(as('client'))
+      .send({ description: 'Mesa 5', users: [] })
+      .expect(403);
+    await request(http)
+      .patch(`/products/${p1}`)
+      .set(as('client'))
+      .send({ description: 'Mesa 5', users: [users.client.email] })
+      .expect(200);
 
     await request(http)
       .post('/pages/bella/plates/unlink')

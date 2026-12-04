@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 import type { AuthUser } from './auth';
@@ -56,6 +56,24 @@ export class Scope {
   async controls(user: AuthUser, ownerId: string | null) {
     const owners = await this.owners(user);
     return owners === null || (ownerId !== null && owners.includes(ownerId));
+  }
+
+  /**
+   * Guard for a "Usuários com acesso" save: whether `wanted` (owner ignored) differs from the `current` shared e-mails.
+   * Anyone who can edit may resend the same list; only who controls the owner may change it.
+   */
+  async accessChanged(
+    user: AuthUser,
+    owner: { id: string | null; email?: string },
+    current: string[],
+    wanted: string[],
+  ) {
+    const next = [...new Set(wanted.filter((e) => e !== owner.email))];
+    const changed =
+      next.length !== current.length || next.some((e) => !current.includes(e));
+    if (changed && !(await this.controls(user, owner.id)))
+      throw new ForbiddenException('Só o dono pode alterar quem tem acesso.');
+    return changed;
   }
 
   /** User ids for a list of e-mails ("Usuários com acesso"); unknown e-mails are reported back. */

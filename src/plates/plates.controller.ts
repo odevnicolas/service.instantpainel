@@ -384,7 +384,25 @@ export class PlatesController {
   ) {
     const plate = await this.find(me, code);
     let access: Prisma.PlateUpdateInput['access'];
-    if (body.users) {
+    const shared =
+      body.users &&
+      (await this.prisma.plate.findUniqueOrThrow({
+        where: { code: plate.code },
+        select: {
+          ownerId: true,
+          access: { select: { user: { select: { email: true } } } },
+        },
+      }));
+    if (
+      body.users &&
+      shared &&
+      (await this.scope.accessChanged(
+        me,
+        { id: shared.ownerId, email: plate.owner?.email },
+        shared.access.map((a) => a.user.email),
+        body.users,
+      ))
+    ) {
       const { ids, missing } = await this.scope.userIds(
         body.users.filter((e) => e !== plate.owner?.email),
       );

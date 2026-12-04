@@ -76,6 +76,7 @@ export class PagesController {
         select: {
           slug: true,
           title: true,
+          ownerId: true,
           owner: { select: { email: true } },
           _count: { select: { plates: true, hits: true } },
         },
@@ -84,6 +85,7 @@ export class PagesController {
       }),
       this.prisma.page.count({ where }),
     ]);
+    const owners = await this.scope.owners(me);
     return {
       items: pages.map((p) => ({
         slug: p.slug,
@@ -91,6 +93,8 @@ export class PagesController {
         owner: p.owner.email,
         products: p._count.plates,
         views: p._count.hits,
+        // Same rule as scope.controls: the "Acessos" button shows only for who may change them
+        canManageAccess: owners === null || owners.includes(p.ownerId),
       })),
       total,
     };
@@ -127,16 +131,25 @@ export class PagesController {
     @Body(new ZodPipe(pageSchema)) body: PageBody,
   ) {
     const current = await this.find(me, slug);
-    const access = await this.accessIds(body.users, current.owner.email);
+    const changed = await this.scope.accessChanged(
+      me,
+      { id: current.ownerId, email: current.owner.email },
+      current.access.map((a) => a.user.email),
+      body.users,
+    );
+    const access =
+      changed && (await this.accessIds(body.users, current.owner.email));
     const page = await this.unique(() =>
       this.prisma.page.update({
         where: { id: current.id },
         data: {
           ...this.data(body),
-          access: {
-            deleteMany: {},
-            create: access.map((userId) => ({ userId })),
-          },
+          ...(access && {
+            access: {
+              deleteMany: {},
+              create: access.map((userId) => ({ userId })),
+            },
+          }),
         },
         include: pageInclude,
       }),
