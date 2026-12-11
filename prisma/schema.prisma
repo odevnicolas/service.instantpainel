@@ -245,11 +245,16 @@ model MenuReservation {
   id        String   @id @default(uuid())
   menuId    String
   menu      Menu     @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  /// Plate code (plaquinha): its redirect is pointed at this menu with ?mesa=CODE while it has reservations
   table     String
   date      DateTime @db.Date
   name      String
   message   String
+  /// Where the plate pointed before the first reservation took it over; restored when its last reservation is deleted
+  previousLink   String?
+  previousPageId String?
   createdAt DateTime @default(now())
 
   @@index([menuId, date])
+  @@index([table])
 }

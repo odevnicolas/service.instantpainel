@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { plateCode } from '../common/urls';
 import { file } from '../pages/page.schema';
 
 // Mirror of the Menu contract in cardapio-front (app/cardapios/types.ts). Keep both in sync.
@@ -107,7 +108,11 @@ export const menuSchema = z.object({
 export type MenuBody = z.output<typeof menuSchema>;
 
 export const reservationSchema = z.object({
-  table: text(20).min(1, 'Informe a mesa.'),
+  /** Plate code (or its URL, …/p/GZPZ) */
+  table: z
+    .string()
+    .transform((v) => plateCode(v) ?? '')
+    .refine(Boolean, 'Informe o código da plaquinha (ex.: GZPZ).'),
   date: z.iso.date('Data inválida.'),
   name: text(100).min(1, 'Informe o nome do aniversariante.'),
   message: text(500).min(1, 'Escreva a mensagem.'),

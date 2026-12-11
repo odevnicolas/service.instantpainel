@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   ConflictException,
   Controller,
@@ -15,6 +16,8 @@ import { z } from 'zod';
 import { CurrentUser, type AuthUser } from '../common/auth';
 import { Scope } from '../common/scope';
 import { ZodPipe } from '../common/zod';
+import { env } from '../env';
+import { GOOGLE_ONLY } from '../plates/plates.controller';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 import {
@@ -110,9 +113,48 @@ export class MenusController {
     @Body(new ZodPipe(reservationSchema)) body: Reservation,
   ) {
     const menu = await this.find(me, slug);
-    const r = await this.prisma.menuReservation.create({
-      data: { ...body, date: new Date(body.date), menuId: menu.id },
+    const code = body.table;
+    // The plate must exist, be active and be one the operator can edit (same rule as "Editar produto")
+    const plate = await this.prisma.plate.findFirst({
+      where: { AND: [{ code }, await this.scope.plates(me)] },
+      select: {
+        link: true,
+        pageId: true,
+        batch: { select: { google: true } },
+      },
     });
+    if (!plate)
+      throw new NotFoundException(
+        `Plaquinha ${code} não encontrada (ou ainda não ativada, ou sem acesso).`,
+      );
+    if (plate.batch?.google) throw new BadRequestException(GOOGLE_ONLY);
+
+    const link = `${env.MENU_URL}/c/${menu.slug}?mesa=${code}`;
+    // Already taken over by an earlier reservation: keep the destination it saved, not our own link
+    const earlier =
+      plate.link === link && !plate.pageId
+        ? await this.prisma.menuReservation.findFirst({
+            where: { table: code, menuId: menu.id },
+            orderBy: { createdAt: 'asc' },
+            select: { previousLink: true, previousPageId: true },
+          })
+        : undefined;
+    const [r] = await this.prisma.$transaction([
+      this.prisma.menuReservation.create({
+        data: {
+          ...body,
+          date: new Date(body.date),
+          menuId: menu.id,
+          previousLink: earlier ? earlier.previousLink : plate.link,
+          previousPageId: earlier ? earlier.previousPageId : plate.pageId,
+        },
+      }),
+      // A page wins over the link in /r/:code, so the plate is unlinked from it
+      this.prisma.plate.update({
+        where: { code },
+        data: { link, pageId: null },
+      }),
+    ]);
     return toReservation(r);
   }
 
@@ -124,8 +166,37 @@ export class MenusController {
     @Param('id') id: string,
   ) {
     const menu = await this.find(me, slug);
-    await this.prisma.menuReservation.deleteMany({
+    const r = await this.prisma.menuReservation.findFirst({
       where: { id, menuId: menu.id },
+    });
+    if (!r) return;
+    await this.prisma.menuReservation.delete({ where: { id: r.id } });
+    // Last reservation of this plate gone: it goes back to where it pointed, unless someone changed it meanwhile
+    // Past reservations stay in the table (not listed): only today's and upcoming ones hold the plate
+    const others = await this.prisma.menuReservation.count({
+      where: {
+        table: r.table,
+        menuId: menu.id,
+        date: { gte: new Date(today()) },
+      },
+    });
+    if (others) return;
+    // The old page may have been deleted since: then the plate keeps just the old link
+    const pageId =
+      r.previousPageId &&
+      (
+        await this.prisma.page.findUnique({
+          where: { id: r.previousPageId },
+          select: { id: true },
+        })
+      )?.id;
+    await this.prisma.plate.updateMany({
+      where: {
+        code: r.table,
+        pageId: null,
+        link: `${env.MENU_URL}/c/${menu.slug}?mesa=${r.table}`,
+      },
+      data: { link: r.previousLink, pageId: pageId ?? null },
     });
   }
 
@@ -166,4 +237,10 @@ const toReservation = (r: {
   date: Date;
   name: string;
   message: string;
-}) => ({ ...r, date: r.date.toISOString().slice(0, 10) });
+}) => ({
+  id: r.id,
+  table: r.table,
+  date: r.date.toISOString().slice(0, 10),
+  name: r.name,
+  message: r.message,
+});

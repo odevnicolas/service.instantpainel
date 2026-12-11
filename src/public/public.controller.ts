@@ -128,7 +128,7 @@ export class PublicController {
         ? await this.prisma.menuReservation.findFirst({
             where: {
               menuId: menu.id,
-              table: table.trim(),
+              table: table.trim().toUpperCase(), // plate codes are stored uppercase
               date: new Date(today()),
             },
             select: { name: true, message: true },
