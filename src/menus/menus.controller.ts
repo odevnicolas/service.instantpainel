@@ -5,6 +5,7 @@ import {
   Controller,
   Delete,
   Get,
+  ForbiddenException,
   Headers,
   HttpCode,
   NotFoundException,
@@ -15,9 +16,10 @@ import {
 import { z } from 'zod';
 import { CurrentUser, type AuthUser } from '../common/auth';
 import { Scope } from '../common/scope';
-import { ZodPipe } from '../common/zod';
+import { email, ZodPipe } from '../common/zod';
 import { env } from '../env';
 import { GOOGLE_ONLY } from '../plates/plates.controller';
+import { PlateRelease } from './plate-release';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 import {
@@ -28,20 +30,21 @@ import {
 } from './menu.schema';
 
 type Reservation = z.output<typeof reservationSchema>;
+const accessSchema = z.object({ users: z.array(email).max(50) });
 
-/** "Cardápios": the owner's menus (no sharing yet), their hours and birthday reservations. */
+/** "Cardápios": the menus the user owns or that were shared with them, their hours and birthday reservations. */
 @Controller('menus')
 export class MenusController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly scope: Scope,
+    private readonly plates: PlateRelease,
   ) {}
 
   @Get()
   async list(@CurrentUser() me: AuthUser) {
-    const owners = await this.scope.owners(me);
     return this.prisma.menu.findMany({
-      where: owners ? { ownerId: { in: owners } } : {},
+      where: await this.scope.menus(me),
       select: { slug: true, title: true, owner: { select: { email: true } } },
       orderBy: { createdAt: 'desc' },
     });
@@ -92,7 +95,45 @@ export class MenusController {
   @HttpCode(204)
   async remove(@CurrentUser() me: AuthUser, @Param('slug') slug: string) {
     const menu = await this.find(me, slug);
+    if (!(await this.scope.controls(me, menu.ownerId)))
+      throw new ForbiddenException('Só o dono pode excluir o cardápio.');
     await this.prisma.menu.delete({ where: { id: menu.id } });
+  }
+
+  /** "Usuários com acesso": who besides the owner can open and edit the menu. */
+  @Get(':slug/access')
+  async access(@CurrentUser() me: AuthUser, @Param('slug') slug: string) {
+    const menu = await this.find(me, slug);
+    const rows = await this.prisma.menuAccess.findMany({
+      where: { menuId: menu.id },
+      select: { user: { select: { email: true } } },
+    });
+    return rows.map((a) => a.user.email);
+  }
+
+  /** Replaces the shared list; only the owner (or its manager/admin) may change it. */
+  @Put(':slug/access')
+  async share(
+    @CurrentUser() me: AuthUser,
+    @Param('slug') slug: string,
+    @Body(new ZodPipe(accessSchema)) body: z.output<typeof accessSchema>,
+  ) {
+    const menu = await this.find(me, slug);
+    if (!(await this.scope.controls(me, menu.ownerId)))
+      throw new ForbiddenException('Só o dono pode alterar quem tem acesso.');
+    const { ids, missing } = await this.scope.userIds(body.users);
+    if (missing.length)
+      throw new BadRequestException(
+        `Usuário não encontrado: ${missing.join(', ')}. Crie o usuário antes de dar acesso.`,
+      );
+    const users = ids.filter((id) => id !== menu.ownerId);
+    await this.prisma.$transaction([
+      this.prisma.menuAccess.deleteMany({ where: { menuId: menu.id } }),
+      this.prisma.menuAccess.createMany({
+        data: users.map((userId) => ({ menuId: menu.id, userId })),
+      }),
+    ]);
+    return this.access(me, slug);
   }
 
   /** Today's and upcoming reservations (past ones are kept, not listed). */
@@ -170,40 +211,14 @@ export class MenusController {
       where: { id, menuId: menu.id },
     });
     if (!r) return;
+    // Last reservation of this plate: it goes back to where it pointed (read before the delete: this one may hold it)
+    await this.plates.release(menu.id, r.table, r.id);
     await this.prisma.menuReservation.delete({ where: { id: r.id } });
-    // Last reservation of this plate gone: it goes back to where it pointed, unless someone changed it meanwhile
-    // Past reservations stay in the table (not listed): only today's and upcoming ones hold the plate
-    const others = await this.prisma.menuReservation.count({
-      where: {
-        table: r.table,
-        menuId: menu.id,
-        date: { gte: new Date(today()) },
-      },
-    });
-    if (others) return;
-    // The old page may have been deleted since: then the plate keeps just the old link
-    const pageId =
-      r.previousPageId &&
-      (
-        await this.prisma.page.findUnique({
-          where: { id: r.previousPageId },
-          select: { id: true },
-        })
-      )?.id;
-    await this.prisma.plate.updateMany({
-      where: {
-        code: r.table,
-        pageId: null,
-        link: `${env.MENU_URL}/c/${menu.slug}?mesa=${r.table}`,
-      },
-      data: { link: r.previousLink, pageId: pageId ?? null },
-    });
   }
 
   private async find(me: AuthUser, slug: string) {
-    const owners = await this.scope.owners(me);
     const menu = await this.prisma.menu.findFirst({
-      where: { slug, ...(owners && { ownerId: { in: owners } }) },
+      where: { AND: [{ slug }, await this.scope.menus(me)] },
     });
     if (!menu) throw new NotFoundException('Cardápio não encontrado.');
     return menu;

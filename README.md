@@ -99,10 +99,11 @@ Admin faz tudo. Os demais precisam de `erpRole` (senão 403).
 ### Cardápios
 | Método | Rota | Tela | Corpo / observações |
 |---|---|---|---|
-| GET | `/menus` | Cardápios | do dono (revenda: também dos clientes; admin: todos) |
+| GET | `/menus` | Cardápios | do dono e os compartilhados com ele (revenda: também dos clientes; admin: todos) |
 | GET · POST · PUT · DELETE | `/menus` · `/menus/:slug` | Configurar cardápio | `{ slug, title, logo, color, categories }` (`src/menus/menu.schema.ts`); categoria com `hours: { days, from, to }` só abre nesse horário (Brasília) |
 | GET · POST | `/menus/:slug/reservations` | Reservas de aniversário | `{ table, date, name, message }` · lista de hoje em diante |
 | DELETE | `/menus/:slug/reservations/:id` | | |
+| GET · PUT | `/menus/:slug/access` | Usuários com acesso | `{ users: [email] }` · só o dono (revenda/admin) altera e exclui o cardápio |
 | GET | `/public/menus/:slug?mesa=` | Cardápio público (cardapio-front `/c/:slug`) | público · cada categoria vem com `open`; `birthday` = reserva de hoje da mesa |
 
 Importar um cardápio da dguests (só com autorização do restaurante): `API=... EMAIL=... PASSWORD=... node scripts/import-dguests.mjs <usuario-dguests> <slug>`. As fotos são copiadas para `/uploads`.

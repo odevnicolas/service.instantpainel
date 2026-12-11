@@ -53,6 +53,7 @@ model User {
   plateBatches PlateBatch[]
   orderEvents  OrderEvent[]
   menus        Menu[]
+  menuAccess   MenuAccess[]
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 
@@ -234,26 +235,38 @@ model Menu {
   ownerId      String
   owner        User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   reservations MenuReservation[]
+  access       MenuAccess[]
   createdAt    DateTime          @default(now())
   updatedAt    DateTime          @updatedAt
 
   @@index([ownerId])
 }
 
+/// "Usuários com acesso" of a menu (besides its owner)
+model MenuAccess {
+  menuId String
+  menu   Menu   @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([menuId, userId])
+  @@index([userId])
+}
+
 /// Birthday reservation: on `date`, the menu opened from `table`'s QR (/c/<slug>?mesa=<table>) first shows `message` to `name`
 model MenuReservation {
-  id        String   @id @default(uuid())
-  menuId    String
-  menu      Menu     @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  id             String   @id @default(uuid())
+  menuId         String
+  menu           Menu     @relation(fields: [menuId], references: [id], onDelete: Cascade)
   /// Plate code (plaquinha): its redirect is pointed at this menu with ?mesa=CODE while it has reservations
-  table     String
-  date      DateTime @db.Date
-  name      String
-  message   String
+  table          String
+  date           DateTime @db.Date
+  name           String
+  message        String
   /// Where the plate pointed before the first reservation took it over; restored when its last reservation is deleted
   previousLink   String?
   previousPageId String?
-  createdAt DateTime @default(now())
+  createdAt      DateTime @default(now())
 
   @@index([menuId, date])
   @@index([table])

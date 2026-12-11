@@ -9,6 +9,7 @@ import { AuthGuard } from './common/auth';
 import { Scope } from './common/scope';
 import { env } from './env';
 import { MenusController } from './menus/menus.controller';
+import { PlateRelease } from './menus/plate-release';
 import { OrdersController } from './orders/orders.controller';
 import { PagesController } from './pages/pages.controller';
 import { PlatesController } from './plates/plates.controller';
@@ -45,6 +46,7 @@ import { UsersController } from './users/users.controller';
     Scope,
     AuthService,
     StatsService,
+    PlateRelease,
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_GUARD, useClass: AuthGuard },
   ],

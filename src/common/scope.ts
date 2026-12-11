@@ -37,6 +37,19 @@ export class Scope {
       : {};
   }
 
+  /** Menus the user can open and edit. */
+  async menus(user: AuthUser): Promise<Prisma.MenuWhereInput> {
+    const owners = await this.owners(user);
+    return owners
+      ? {
+          OR: [
+            { ownerId: { in: owners } },
+            { access: { some: { userId: user.id } } },
+          ],
+        }
+      : {};
+  }
+
   /** Activated plates ("produtos") the user can see and edit. */
   async plates(user: AuthUser): Promise<Prisma.PlateWhereInput> {
     const owners = await this.owners(user);
