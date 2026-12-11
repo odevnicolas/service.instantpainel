@@ -6,11 +6,14 @@ import {
   NotFoundException,
   Param,
   Post,
+  Query,
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { Public } from '../common/auth';
 import { env } from '../env';
+import { brasiliaNow, isOpen, type Hours } from '../menus/hours';
+import { today } from '../menus/menu.schema';
 import { PrismaService } from '../prisma.service';
 
 /** No login: what plates (QR/NFC) and the public links frontend call. */
@@ -106,6 +109,46 @@ export class PublicController {
       slug: page.slug,
       title: page.title,
       updatedAt: page.updatedAt,
+    };
+  }
+
+  /**
+   * What the public menu (cardapio-front /c/:slug) renders. With ?mesa=, today's birthday reservation for that table
+   * comes along (the menu shows its message first). Each category says whether it's open now (Brasília time).
+   */
+  @Get('public/menus/:slug')
+  async menu(@Param('slug') slug: string, @Query('mesa') table?: string) {
+    const menu = await this.prisma.menu.findUnique({
+      where: { slug },
+      select: { id: true, slug: true, title: true, content: true },
+    });
+    if (!menu) throw new NotFoundException('Cardápio não encontrado.');
+    const birthday =
+      typeof table === 'string' && table.trim()
+        ? await this.prisma.menuReservation.findFirst({
+            where: {
+              menuId: menu.id,
+              table: table.trim(),
+              date: new Date(today()),
+            },
+            select: { name: true, message: true },
+            orderBy: { createdAt: 'desc' },
+          })
+        : null;
+    const content = menu.content as {
+      categories: { hours: Hours | null }[];
+    };
+    const now = brasiliaNow();
+    return {
+      ...content,
+      // Timed categories (Happy Hour…) come with whether they're open right now
+      categories: content.categories.map((c) => ({
+        ...c,
+        open: !c.hours || isOpen(c.hours, now),
+      })),
+      slug: menu.slug,
+      title: menu.title,
+      birthday,
     };
   }
 }

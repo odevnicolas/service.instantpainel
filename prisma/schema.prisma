@@ -52,6 +52,7 @@ model User {
   plateAccess  PlateAccess[]
   plateBatches PlateBatch[]
   orderEvents  OrderEvent[]
+  menus        Menu[]
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 
@@ -220,4 +221,35 @@ model CashEntry {
   createdAt   DateTime @default(now())
 
   @@index([date])
+}
+
+/// Interactive menu ("Cardápios"), public at <cardapio-front>/c/<slug>. The rest of the config is `content` (JSON):
+/// logo, color and the categories with their items; a category with `hours` only opens then (e.g. Happy Hour).
+/// Mirror of the cardapio-front contract (app/cardapios/types.ts), validated in src/menus/menu.schema.ts
+model Menu {
+  id           String            @id @default(uuid())
+  slug         String            @unique
+  title        String
+  content      Json
+  ownerId      String
+  owner        User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  reservations MenuReservation[]
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  @@index([ownerId])
+}
+
+/// Birthday reservation: on `date`, the menu opened from `table`'s QR (/c/<slug>?mesa=<table>) first shows `message` to `name`
+model MenuReservation {
+  id        String   @id @default(uuid())
+  menuId    String
+  menu      Menu     @relation(fields: [menuId], references: [id], onDelete: Cascade)
+  table     String
+  date      DateTime @db.Date
+  name      String
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([menuId, date])
 }
