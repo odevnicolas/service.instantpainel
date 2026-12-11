@@ -5,7 +5,7 @@ import { env } from './env';
 
 /** HTTP setup shared by main.ts and the e2e tests. */
 export function setupApp(app: NestExpressApplication) {
-  app.enableCors({ origin: [env.APP_URL, env.LINKS_URL] });
+  app.enableCors({ origin: [env.APP_URL, env.LINKS_URL, env.MENU_URL] });
   app.useBodyParser('json', { limit: '1mb' }); // page configs with many blocks; files go through /uploads
   app.set('trust proxy', 1); // real client IP behind a proxy, for the rate limiter
 

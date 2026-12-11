@@ -10,6 +10,8 @@ const schema = z.object({
   PUBLIC_URL: base,
   APP_URL: base,
   LINKS_URL: base,
+  /** Cardápio frontend (cardapio-front): CORS */
+  MENU_URL: base.default('https://instantfood.vercel.app'),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must have at least 32 characters'),
   UPLOAD_DIR: z.string().default('./uploads'),
 });
