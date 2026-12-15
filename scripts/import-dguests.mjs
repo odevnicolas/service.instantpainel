@@ -103,6 +103,11 @@ const categories = data.categoria.map((c) => {
       name: clean(p.titulo).slice(0, 120),
       description: clean(p.detalhe).slice(0, 1000),
       price: p.ocultar_preco || p.preco == null ? null : Math.round(p.preco * 100),
+      // Copo/Jarra, Dose/Garrafa, Cachaça/Vodka…
+      prices: p.ocultar_preco ? [] : (p.estFinProdutosPrecos ?? [])
+        .filter((x) => clean(x.nome) && x.preco != null)
+        .slice(0, 10)
+        .map((x) => ({ name: clean(x.nome).slice(0, 40), price: Math.round(x.preco * 100) })),
       image: images.get(p.id) ?? '',
       group: clean(groups.get(p.id_grupo)?.titulo).slice(0, 80),
       tags: Object.entries(TAGS).filter(([flag]) => p[flag]).map(([, tag]) => tag),

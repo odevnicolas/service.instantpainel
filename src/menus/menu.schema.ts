@@ -54,6 +54,16 @@ const item = z.object({
   description: text(1000),
   /** In cents; null = no price shown */
   price: z.number().int().min(0).max(100_000_000).nullable(),
+  /** Named prices ("Copo", "Jarra"; "Dose", "Garrafa"…); when present they're shown instead of `price` */
+  prices: z
+    .array(
+      z.object({
+        name: text(40).min(1, 'Informe o nome da opção de preço.'),
+        price: z.number().int().min(0).max(100_000_000),
+      }),
+    )
+    .max(10)
+    .default([]),
   image: optionalFile,
   /** Sub-heading inside the category ("Chopps", "Cervejas long neck"…); '' = none */
   group: text(80),
