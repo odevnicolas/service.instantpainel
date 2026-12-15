@@ -6,13 +6,12 @@ import {
   HttpCode,
   NotFoundException,
   Param,
-  ParseIntPipe,
   Post,
   Query,
 } from '@nestjs/common';
 import { z } from 'zod';
 import { Roles } from '../common/auth';
-import { ZodPipe } from '../common/zod';
+import { ZodPipe, intId } from '../common/zod';
 import { PrismaService } from '../prisma.service';
 
 const dayQuery = z.object({ date: z.iso.date('Informe o dia.') });
@@ -55,7 +54,7 @@ export class CashController {
 
   @Delete(':id')
   @HttpCode(204)
-  async remove(@Param('id', ParseIntPipe) id: number) {
+  async remove(@Param('id', new ZodPipe(intId)) id: number) {
     const { count } = await this.prisma.cashEntry.deleteMany({ where: { id } });
     if (!count) throw new NotFoundException('Lançamento não encontrado.');
   }

@@ -1,4 +1,8 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 import type { AuthUser } from './auth';
@@ -87,6 +91,18 @@ export class Scope {
     if (changed && !(await this.controls(user, owner.id)))
       throw new ForbiddenException('Só o dono pode alterar quem tem acesso.');
     return changed;
+  }
+
+  /**
+   * Error for e-mails that aren't users ("Usuários com acesso"). Admins and resellers manage users, so they see which
+   * ones; clients get a generic message, so the field can't be used to find out who is registered.
+   */
+  unknownEmails(user: AuthUser, missing: string[], hint = '') {
+    return new BadRequestException(
+      user.role === 'CLIENT'
+        ? 'Não foi possível dar acesso a um ou mais e-mails. Confira com quem gerencia sua conta.'
+        : `Usuário não encontrado: ${missing.join(', ')}.${hint}`,
+    );
   }
 
   /** User ids for a list of e-mails ("Usuários com acesso"); unknown e-mails are reported back. */

@@ -16,15 +16,27 @@ import {
 import { z } from 'zod';
 import { CurrentUser, type AuthUser } from '../common/auth';
 import { Scope } from '../common/scope';
+import { PerUser } from '../common/throttler';
+import { claimKeyFromText, claimRefusal } from '../plates/claim';
 import { plateCode } from '../common/urls';
 import { ZodPipe, listQuery, paginate } from '../common/zod';
 import { Prisma } from '../generated/prisma/client';
 import { GOOGLE_ONLY } from '../plates/plates.controller';
 import { PrismaService } from '../prisma.service';
-import { pageSchema, type PageBody } from './page.schema';
+import {
+  RESERVED_SLUGS,
+  RESERVED_SLUG_MESSAGE,
+  pageSchema,
+  type PageBody,
+} from './page.schema';
 
 const listBody = listQuery.extend({ onlyMine: z.stringbool().default(false) });
-const linkBody = z.object({ code: z.string().trim().min(1).max(500) });
+const linkBody = z.object({
+  /** The code, or the plate URL (…/p/CODE?k=KEY: the key comes along) */
+  code: z.string().trim().min(1).max(500),
+  /** Activation key, when typed apart from the code */
+  claimKey: z.string().trim().max(128).optional(),
+});
 const unlinkBody = z.object({
   codes: z.array(z.string().trim().toUpperCase()).min(1).max(500),
 });
@@ -106,11 +118,14 @@ export class PagesController {
   }
 
   @Post()
+  @PerUser(30)
   async create(
     @CurrentUser() me: AuthUser,
     @Body(new ZodPipe(pageSchema)) body: PageBody,
   ) {
-    const access = await this.accessIds(body.users, me.email);
+    if (RESERVED_SLUGS.has(body.slug))
+      throw new BadRequestException(RESERVED_SLUG_MESSAGE);
+    const access = await this.accessIds(me, body.users, me.email);
     const page = await this.unique(() =>
       this.prisma.page.create({
         data: {
@@ -125,12 +140,15 @@ export class PagesController {
   }
 
   @Put(':slug')
+  @PerUser(30)
   async update(
     @CurrentUser() me: AuthUser,
     @Param('slug') slug: string,
     @Body(new ZodPipe(pageSchema)) body: PageBody,
   ) {
     const current = await this.find(me, slug);
+    if (body.slug !== current.slug && RESERVED_SLUGS.has(body.slug))
+      throw new BadRequestException(RESERVED_SLUG_MESSAGE);
     const changed = await this.scope.accessChanged(
       me,
       { id: current.ownerId, email: current.owner.email },
@@ -138,7 +156,7 @@ export class PagesController {
       body.users,
     );
     const access =
-      changed && (await this.accessIds(body.users, current.owner.email));
+      changed && (await this.accessIds(me, body.users, current.owner.email));
     const page = await this.unique(() =>
       this.prisma.page.update({
         where: { id: current.id },
@@ -175,6 +193,7 @@ export class PagesController {
       where: { pageId: page.id },
       select: { code: true },
       orderBy: { code: 'asc' },
+      take: 2000,
     });
     return plates.map((p) => p.code);
   }
@@ -184,6 +203,7 @@ export class PagesController {
    * an active one must be the caller's (or shared with it) and moves to this page.
    */
   @Post(':slug/plates')
+  @PerUser(20) // an empty plate gets activated here too: no guessing codes
   async linkPlate(
     @CurrentUser() me: AuthUser,
     @Param('slug') slug: string,
@@ -195,7 +215,15 @@ export class PagesController {
       code &&
       (await this.prisma.plate.findUnique({
         where: { code },
-        include: { batch: { select: { google: true } } },
+        include: {
+          batch: {
+            select: {
+              google: true,
+              clientId: true,
+              client: { select: { managerId: true } },
+            },
+          },
+        },
       }));
     if (!code || !plate)
       throw new NotFoundException(
@@ -217,6 +245,17 @@ export class PagesController {
         data: { pageId: page.id },
       });
     } else {
+      // Linking an empty plate activates it: same rules as "Ativar produto" (client of the batch, QR key)
+      const refusal = claimRefusal(
+        me,
+        plate,
+        plate.batch && {
+          clientId: plate.batch.clientId,
+          clientManagerId: plate.batch.client?.managerId ?? null,
+        },
+        body.claimKey || claimKeyFromText(body.code),
+      );
+      if (refusal) throw new ForbiddenException(refusal);
       // Guarded on activatedAt: two people linking the same empty plate at once can't both win
       const { count } = await this.prisma.plate.updateMany({
         where: { code, activatedAt: null },
@@ -258,13 +297,15 @@ export class PagesController {
     return { slug, title, content };
   }
 
-  private async accessIds(emails: string[], ownerEmail: string) {
+  private async accessIds(me: AuthUser, emails: string[], ownerEmail: string) {
     const { ids, missing } = await this.scope.userIds(
       emails.filter((e) => e !== ownerEmail),
     );
     if (missing.length)
-      throw new BadRequestException(
-        `Usuário não encontrado: ${missing.join(', ')}. Crie o usuário antes de dar acesso.`,
+      throw this.scope.unknownEmails(
+        me,
+        missing,
+        ' Crie o usuário antes de dar acesso.',
       );
     return ids;
   }

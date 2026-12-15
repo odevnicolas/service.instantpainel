@@ -15,12 +15,48 @@ export function normalizeUrl(value: string) {
 export const isHttpUrl = (v: string) =>
   /^https?:\/\//i.test(v) && normalizeUrl(v) !== undefined;
 
-// No 0/O/1/I: codes get typed by hand from the printed plate. 32 symbols, 4 chars ≈ 1M codes.
+// No 0/O/1/I: codes get typed by hand from the printed plate. 32 symbols, 4 chars ≈ 1M codes (6 ≈ 1G).
 const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-export const newPlateCode = () =>
-  Array.from({ length: 4 }, () => ALPHABET[randomInt(ALPHABET.length)]).join(
-    '',
-  );
+export const newPlateCode = (length = 4) =>
+  Array.from({ length }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
+
+/** Extensions /uploads hands out (see uploads.controller.ts). */
+export const UPLOAD_EXTS = ['png', 'jpg', 'gif', 'webp', 'svg', 'pdf'] as const;
+type UploadExt = (typeof UPLOAD_EXTS)[number];
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+
+/**
+ * A file uploaded to this API: `${publicUrl}/uploads/<uuid>.<ext>` exactly. Parsed as a URL (not a string prefix),
+ * so `%2e%2e`, `?` or `#` can't turn it into another route of the API.
+ */
+export function isUploadUrl(
+  value: string,
+  publicUrl: string,
+  exts: readonly UploadExt[] = UPLOAD_EXTS,
+) {
+  try {
+    const url = new URL(value);
+    const base = new URL(publicUrl);
+    const prefix = base.pathname
+      .replace(/\/+$/, '')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const name = new RegExp(
+      `^${prefix}/uploads/${UUID}\\.(${exts.join('|')})$`,
+    );
+    return (
+      url.origin === base.origin &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash &&
+      !value.includes('?') &&
+      !value.includes('#') &&
+      name.test(url.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Plate code from what people type or paste: the code itself or the plate URL (…/p/ABCD). */
 export function plateCode(raw: string) {

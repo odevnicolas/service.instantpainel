@@ -1,9 +1,11 @@
 import {
   Injectable,
+  Logger,
   type OnApplicationBootstrap,
   type OnApplicationShutdown,
 } from '@nestjs/common';
 import { env } from '../env';
+import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 import { today } from './menu.schema';
 
@@ -22,13 +24,18 @@ export class PlateRelease
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
   private timer?: ReturnType<typeof setInterval>;
+  private readonly logger = new Logger(PlateRelease.name);
 
   constructor(private readonly prisma: PrismaService) {}
 
   onApplicationBootstrap() {
     if (process.env.NODE_ENV === 'test') return;
-    void this.sweep().catch(() => {});
-    this.timer = setInterval(() => void this.sweep().catch(() => {}), HOUR);
+    const run = () =>
+      void this.sweep().catch((e: Error) =>
+        this.logger.error(`Reservation sweep failed: ${e.name}: ${e.message}`),
+      );
+    run();
+    this.timer = setInterval(run, HOUR);
   }
 
   onApplicationShutdown() {
@@ -51,8 +58,13 @@ export class PlateRelease
    * Back to where the plate pointed, if nothing from today on holds it and nobody changed its link meanwhile.
    * `leaving`: a reservation about to be deleted (it no longer holds the plate, but may hold its original destination).
    */
-  async release(menuId: string, table: string, leaving?: string) {
-    const holding = await this.prisma.menuReservation.count({
+  async release(
+    menuId: string,
+    table: string,
+    leaving?: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    const holding = await db.menuReservation.count({
       where: {
         menuId,
         table,
@@ -62,7 +74,7 @@ export class PlateRelease
     });
     if (holding) return;
     // The first reservation saved the original destination (later ones copy it)
-    const first = await this.prisma.menuReservation.findFirst({
+    const first = await db.menuReservation.findFirst({
       where: { menuId, table },
       orderBy: { createdAt: 'asc' },
       select: {
@@ -75,11 +87,11 @@ export class PlateRelease
     // The old page may have been deleted since: then the plate keeps just the old link
     const page =
       first.previousPageId &&
-      (await this.prisma.page.findUnique({
+      (await db.page.findUnique({
         where: { id: first.previousPageId },
         select: { id: true },
       }));
-    await this.prisma.plate.updateMany({
+    await db.plate.updateMany({
       where: {
         code: table,
         pageId: null,

@@ -7,18 +7,26 @@ import {
   ForbiddenException,
   Get,
   HttpCode,
+  HttpStatus,
+  Logger,
   NotFoundException,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
   Query,
+  Res,
 } from '@nestjs/common';
 import { z } from 'zod';
 import { AuthService, hashPassword } from '../auth/auth.service';
 import { CurrentUser, Roles, type AuthUser } from '../common/auth';
+import { PerUser, RequestIp } from '../common/throttler';
+import { AuditService } from '../audit/audit.service';
+import type { Response } from 'express';
+import { LINK_REQUESTED, LinkRequestsService } from './link-requests.service';
 import { ZodPipe, email, listQuery, paginate, password } from '../common/zod';
 import { Prisma } from '../generated/prisma/client';
+import { env } from '../env';
 import { PrismaService } from '../prisma.service';
 
 const name = z.string().trim().min(1).max(100);
@@ -50,6 +58,20 @@ const userSelect = {
   status: true,
   _count: { select: { pages: true } },
 } as const;
+/** Which security-relevant fields a PATCH /users/:id really changes (password, role, erpRole). */
+export function securityChanges(
+  current: { role: string; erpRole: string | null },
+  body: { password?: string; role?: string; erpRole?: string | null },
+) {
+  const changed: string[] = [];
+  if (body.password) changed.push('password');
+  if (body.role !== undefined && body.role !== current.role)
+    changed.push('role');
+  if (body.erpRole !== undefined && body.erpRole !== current.erpRole)
+    changed.push('erpRole');
+  return changed;
+}
+
 const view = ({
   _count,
   ...u
@@ -62,9 +84,13 @@ const view = ({
 @Controller('users')
 @Roles('ADMIN', 'RESELLER')
 export class UsersController {
+  private readonly logger = new Logger(UsersController.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
+    private readonly audit: AuditService,
+    private readonly linkRequests: LinkRequestsService,
   ) {}
 
   @Get()
@@ -126,35 +152,96 @@ export class UsersController {
     }
   }
 
-  /** "Relacionar usuário existente": takes over a user that nobody manages yet. */
+  /**
+   * "Relacionar usuário existente". Admins link a free (or another manager's) user directly. Resellers only ask:
+   * a pending request the user approves in "Minha conta" (see LinkRequestsService), answered 202 with the same
+   * neutral message whatever the e-mail is, so it tells nothing about who is registered.
+   */
   @Post('link')
+  @PerUser(20) // each try costs a reseller a request: no bulk probing
   async link(
     @CurrentUser() me: AuthUser,
     @Body(new ZodPipe(linkBody)) body: z.output<typeof linkBody>,
+    @Res({ passthrough: true }) res: Response,
+    @RequestIp() ip: string | null,
   ) {
+    if (me.role !== 'ADMIN') {
+      if (!env.RESELLER_LINK_ENABLED)
+        throw new ForbiddenException(
+          'Só administradores podem relacionar usuários existentes.',
+        );
+      const targetId = await this.linkRequests.request(me, body.email);
+      if (targetId)
+        await this.audit.record({
+          action: 'USER_LINK_REQUEST',
+          actor: me,
+          targetType: 'User',
+          targetId,
+          ip,
+        });
+      else this.logger.warn(`link request not eligible: reseller=${me.id}`);
+      res.status(HttpStatus.ACCEPTED);
+      return LINK_REQUESTED;
+    }
+
     const user = await this.prisma.user.findUnique({
       where: { email: body.email },
     });
     if (!user) throw new NotFoundException('Nenhum usuário com este e-mail.');
-    if (user.id === me.id || user.role === 'ADMIN')
-      throw new BadRequestException('Este usuário não pode ser relacionado.');
-    if (me.role !== 'ADMIN' && user.role !== 'CLIENT')
-      throw new ForbiddenException(
-        'Revendedores só podem relacionar clientes.',
-      );
     if (user.managerId === me.id)
       throw new ConflictException('Este usuário já está relacionado a você.');
-    if (user.managerId && me.role !== 'ADMIN')
+    if (user.id === me.id || user.role === 'ADMIN')
+      throw new BadRequestException('Este usuário não pode ser relacionado.');
+    // Guarded on the manager it had: two admins linking the same user at once can't both win
+    const { count } = await this.prisma.user.updateMany({
+      where: { id: user.id, managerId: user.managerId },
+      data: { managerId: me.id },
+    });
+    if (!count)
       throw new ConflictException(
-        'Este usuário já é gerenciado por outra conta.',
+        'Este usuário acabou de mudar. Tente de novo.',
       );
-    return view(
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { managerId: me.id },
-        select: userSelect,
-      }),
-    );
+    await this.audit.record({
+      action: 'USER_LINK_DIRECT',
+      actor: me,
+      targetType: 'User',
+      targetId: user.id,
+      ip,
+      meta: { previousManagerId: user.managerId },
+    });
+    return {
+      ...view(
+        await this.prisma.user.findUniqueOrThrow({
+          where: { id: user.id },
+          select: userSelect,
+        }),
+      ),
+      linked: true,
+    };
+  }
+
+  /** Link requests this admin/reseller sent that still wait for the user's answer. */
+  @Get('link-requests')
+  outgoingLinkRequests(@CurrentUser() me: AuthUser) {
+    return this.linkRequests.outgoing(me);
+  }
+
+  /** Withdraws a pending link request. */
+  @Delete('link-requests/:id')
+  async cancelLinkRequest(
+    @CurrentUser() me: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @RequestIp() ip: string | null,
+  ) {
+    await this.linkRequests.cancel(me, id);
+    await this.audit.record({
+      action: 'USER_LINK_CANCEL',
+      actor: me,
+      targetType: 'LinkRequest',
+      targetId: id,
+      ip,
+    });
+    return { ok: true };
   }
 
   @Patch(':id')
@@ -162,8 +249,9 @@ export class UsersController {
     @CurrentUser() me: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body(new ZodPipe(updateBody)) body: z.output<typeof updateBody>,
+    @RequestIp() ip: string | null,
   ) {
-    await this.managed(me, id);
+    const current = await this.managed(me, id);
     if ((body.role || body.erpRole !== undefined) && me.role !== 'ADMIN')
       throw new ForbiddenException(
         'Só administradores mudam o nível de um usuário.',
@@ -174,6 +262,19 @@ export class UsersController {
       erpRole: body.erpRole,
     };
     if (body.password) data.passwordHash = await hashPassword(body.password);
+    // New password or new powers: the user's open sessions end (they log in again with what changed)
+    const changed = securityChanges(current, body);
+    if (changed.length) {
+      data.sessionVersion = { increment: 1 };
+      await this.audit.record({
+        action: 'USER_SECURITY_UPDATE',
+        actor: me,
+        targetType: 'User',
+        targetId: id,
+        ip,
+        meta: { changed },
+      });
+    }
     return view(
       await this.prisma.user.update({
         where: { id },
@@ -187,15 +288,23 @@ export class UsersController {
   async suspend(
     @CurrentUser() me: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @RequestIp() ip: string | null,
   ) {
     await this.managed(me, id);
-    return view(
-      await this.prisma.user.update({
-        where: { id },
-        data: { status: 'SUSPENDED' },
-        select: userSelect,
-      }),
-    );
+    // sessionVersion too: reactivating later doesn't bring old tokens back
+    const user = await this.prisma.user.update({
+      where: { id },
+      data: { status: 'SUSPENDED', sessionVersion: { increment: 1 } },
+      select: userSelect,
+    });
+    await this.audit.record({
+      action: 'USER_SUSPEND',
+      actor: me,
+      targetType: 'User',
+      targetId: id,
+      ip,
+    });
+    return view(user);
   }
 
   @Post(':id/activate')
@@ -213,15 +322,32 @@ export class UsersController {
     );
   }
 
-  /** Deletes the user and the pages it owns; its plates stay, without owner. */
+  /**
+   * Deletes the user and the pages it owns; its plates stay, without owner.
+   * A reseller's clients move to whoever deletes it: left without a manager, any reseller could "relacionar" them.
+   */
   @Delete(':id')
   @HttpCode(204)
   async remove(
     @CurrentUser() me: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @RequestIp() ip: string | null,
   ) {
     await this.managed(me, id);
-    await this.prisma.user.delete({ where: { id } });
+    await this.prisma.$transaction([
+      this.prisma.user.updateMany({
+        where: { managerId: id },
+        data: { managerId: me.id },
+      }),
+      this.prisma.user.delete({ where: { id } }),
+    ]);
+    await this.audit.record({
+      action: 'USER_DELETE',
+      actor: me,
+      targetType: 'User',
+      targetId: id,
+      ip,
+    });
   }
 
   /** "Logar como": a short session as the managed user (token carries who started it). */
@@ -229,12 +355,33 @@ export class UsersController {
   async impersonate(
     @CurrentUser() me: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @RequestIp() ip: string | null,
   ) {
     const user = await this.managed(me, id);
     if (user.status !== 'ACTIVE')
       throw new BadRequestException('Este usuário está suspenso.');
+    // The token carries who started it (admin → reseller → client keeps the admin) and both session versions
+    const originId = me.impersonatorId ?? me.id;
+    const origin = me.impersonatorId
+      ? await this.prisma.user.findUniqueOrThrow({
+          where: { id: originId },
+          select: { sessionVersion: true },
+        })
+      : me;
+    await this.audit.record({
+      action: 'USER_IMPERSONATE',
+      actor: me,
+      targetType: 'User',
+      targetId: user.id,
+      ip,
+    });
     return this.auth.token(
-      { sub: user.id, imp: me.impersonatorId ?? me.id },
+      {
+        sub: user.id,
+        sv: user.sessionVersion,
+        imp: originId,
+        asv: origin.sessionVersion,
+      },
       2 * 60 * 60,
     );
   }

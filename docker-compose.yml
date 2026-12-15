@@ -1,5 +1,6 @@
 # Local development database. Start with: docker compose up -d
-# Host port 5433 (5432 is often taken by another local Postgres).
+# Host port 5433 (5432 is often taken by another local Postgres), bound to this machine only.
+# Development only: never use this file (or its default password) for a deployed database.
 services:
   db:
     image: postgres:17-alpine
@@ -7,10 +8,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: instantpainel
-      POSTGRES_PASSWORD: instantpainel
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-instantpainel}
       POSTGRES_DB: instantpainel
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       # Creates the e2e test database on first start
