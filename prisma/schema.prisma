@@ -35,29 +35,61 @@ enum OrderStage {
 }
 
 model User {
-  id           String        @id @default(uuid())
-  email        String        @unique
-  name         String
-  passwordHash String
-  role         Role          @default(CLIENT)
-  status       UserStatus    @default(ACTIVE)
-  erpRole      ErpRole?
+  id                      String        @id @default(uuid())
+  email                   String        @unique
+  name                    String
+  passwordHash            String
+  role                    Role          @default(CLIENT)
+  status                  UserStatus    @default(ACTIVE)
+  erpRole                 ErpRole?
   /// Reseller (or admin) that manages this user ("Usuários" screen)
-  managerId    String?
-  manager      User?         @relation("Managed", fields: [managerId], references: [id], onDelete: SetNull)
-  managed      User[]        @relation("Managed")
-  pages        Page[]
-  pageAccess   PageAccess[]
-  plates       Plate[]
-  plateAccess  PlateAccess[]
-  plateBatches PlateBatch[]
-  orderEvents  OrderEvent[]
-  menus        Menu[]
-  menuAccess   MenuAccess[]
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
+  managerId               String?
+  manager                 User?         @relation("Managed", fields: [managerId], references: [id], onDelete: SetNull)
+  managed                 User[]        @relation("Managed")
+  pages                   Page[]
+  pageAccess              PageAccess[]
+  plates                  Plate[]
+  plateAccess             PlateAccess[]
+  plateBatches            PlateBatch[]
+  orderEvents             OrderEvent[]
+  menus                   Menu[]
+  menuAccess              MenuAccess[]
+  /// Bumped to end every session of the user at once (password change, "sair de todos", suspension, role change)
+  sessionVersion          Int           @default(0)
+  linkRequestsSent        LinkRequest[] @relation("LinkRequester")
+  linkRequestsReceived    LinkRequest[] @relation("LinkTarget")
+  batchesForClient        PlateBatch[]  @relation("BatchClient")
+  uploads                 Upload[]
+  auditLogsAsActor        AuditLog[]    @relation("AuditActor")
+  auditLogsAsImpersonator AuditLog[]    @relation("AuditImpersonator")
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
 
   @@index([managerId])
+}
+
+enum LinkRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  CANCELED
+}
+
+/// "Relacionar usuário existente" by a reseller: the client approves it in "Minha conta" before being managed.
+/// At most one PENDING per (requester, target): partial unique index in the migration SQL.
+model LinkRequest {
+  id          String            @id @default(uuid())
+  requesterId String
+  requester   User              @relation("LinkRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  targetId    String
+  target      User              @relation("LinkTarget", fields: [targetId], references: [id], onDelete: Cascade)
+  status      LinkRequestStatus @default(PENDING)
+  expiresAt   DateTime
+  respondedAt DateTime?
+  createdAt   DateTime          @default(now())
+
+  @@index([requesterId, status])
+  @@index([targetId, status, expiresAt])
 }
 
 /// One "Gerar plaquinhas" run: the log of what was generated, by whom, and the URL printed in its QR codes
@@ -77,12 +109,16 @@ model PlateBatch {
   layout      Json?
   createdById String?
   createdBy   User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  /// Client the batch was made for: when set, only them (or their manager, or an admin) can activate its plates
+  clientId    String?
+  client      User?    @relation("BatchClient", fields: [clientId], references: [id], onDelete: SetNull)
   plates      Plate[]
   /// Production order sent from "Plaquinhas" (one per batch)
   order       Order?
   createdAt   DateTime @default(now())
 
   @@index([createdAt])
+  @@index([clientId])
 }
 
 /// Links page built in the painel and rendered by the public links frontend
@@ -131,6 +167,8 @@ model Plate {
   /// "Descrição interna"
   description  String?
   activatedAt  DateTime?
+  /// SHA-256 (hex) of the activation key printed in the plate's QR (?k=); null = legacy plate, no key needed
+  claimKeyHash String?
   createdAt    DateTime      @default(now())
   batchId      String?
   batch        PlateBatch?   @relation(fields: [batchId], references: [id], onDelete: SetNull)
@@ -164,6 +202,7 @@ model Hit {
 
   @@index([plateCode, createdAt])
   @@index([pageId, createdAt])
+  @@index([createdAt])
 }
 
 /// Production order (ERP)
@@ -270,4 +309,38 @@ model MenuReservation {
 
   @@index([menuId, date])
   @@index([table])
+}
+
+/// A file stored by POST /uploads: who sent it and how big, for quotas and orphan cleanup
+model Upload {
+  id        String   @id @default(uuid())
+  /// "<uuid>.<ext>" under UPLOAD_DIR, served at /uploads/<filename>
+  filename  String   @unique
+  mime      String
+  sizeBytes Int
+  ownerId   String?
+  owner     User?    @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+
+  @@index([ownerId, createdAt])
+  @@index([createdAt])
+}
+
+/// Security-relevant actions (who, as whom, on what). `meta` never carries secrets.
+model AuditLog {
+  id             String   @id @default(uuid())
+  actorId        String?
+  actor          User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  impersonatorId String?
+  impersonator   User?    @relation("AuditImpersonator", fields: [impersonatorId], references: [id], onDelete: SetNull)
+  action         String
+  targetType     String?
+  targetId       String?
+  ip             String?
+  meta           Json?
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
 }

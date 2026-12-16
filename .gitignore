@@ -35,12 +35,16 @@ lerna-debug.log*
 !.vscode/launch.json
 !.vscode/extensions.json
 
-# dotenv environment variable files
+# dotenv environment variable files (every variant; only the example is versioned)
 .env
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
+.env.*
+!.env.example
+
+# keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
 
 # temp directory
 .temp

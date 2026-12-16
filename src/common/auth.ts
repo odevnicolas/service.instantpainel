@@ -29,6 +29,7 @@ export const authUserSelect = {
   status: true,
   managerId: true,
   erpRole: true,
+  sessionVersion: true,
 } as const;
 export type AuthUser = {
   id: string;
@@ -38,8 +39,25 @@ export type AuthUser = {
   managerId: string | null;
   erpRole: ErpRole | null;
   impersonatorId?: string;
+  /** User.sessionVersion the request was authenticated with (new tokens are signed with it) */
+  sessionVersion: number;
+  /** Expiry of the presented token (seconds since epoch), to reissue one with the same lifetime */
+  tokenExp?: number;
 };
-export type TokenPayload = { sub: string; imp?: string };
+/**
+ * `sv`: the user's sessionVersion when the token was issued; `imp`: who started a "Logar como", `asv` their
+ * sessionVersion. Tokens issued before sessions were versioned carry neither: they count as version 0.
+ */
+export type TokenPayload = {
+  sub: string;
+  imp?: string;
+  sv?: number;
+  asv?: number;
+  exp?: number;
+};
+
+/** The version a token claims (legacy tokens without it = 0). */
+export const tokenVersion = (v: unknown) => (typeof v === 'number' ? v : 0);
 
 export const CurrentUser = createParamDecorator(
   (_: unknown, ctx: ExecutionContext) =>
@@ -76,7 +94,21 @@ export class AuthGuard implements CanActivate {
       where: { id: payload.sub },
       select: authUserSelect,
     });
-    if (!user || user.status !== 'ACTIVE')
+    // sessionVersion bumped (password change, "sair de todos", suspension): every older token is dead
+    if (
+      !user ||
+      user.status !== 'ACTIVE' ||
+      tokenVersion(payload.sv) !== user.sessionVersion
+    )
+      throw new UnauthorizedException(
+        'Sua sessão não é mais válida. Entre novamente.',
+      );
+    // "Logar como": whoever started it must still be allowed to (active, admin/reseller, still managing the user)
+    // and still be on the same session version
+    if (
+      payload.imp &&
+      !(await this.impersonationValid(payload.imp, payload.asv, user))
+    )
       throw new UnauthorizedException(
         'Sua sessão não é mais válida. Entre novamente.',
       );
@@ -88,6 +120,8 @@ export class AuthGuard implements CanActivate {
       managerId: user.managerId,
       erpRole: user.erpRole,
       impersonatorId: payload.imp,
+      sessionVersion: user.sessionVersion,
+      tokenExp: payload.exp,
     };
 
     const roles = this.reflector.getAllAndOverride<Role[] | undefined>(
@@ -98,4 +132,33 @@ export class AuthGuard implements CanActivate {
       throw new ForbiddenException('Você não tem permissão para isso.');
     return true;
   }
+
+  private async impersonationValid(
+    impersonatorId: string,
+    asv: unknown,
+    target: { managerId: string | null },
+  ) {
+    const imp = await this.prisma.user.findUnique({
+      where: { id: impersonatorId },
+      select: { role: true, status: true, sessionVersion: true },
+    });
+    return (
+      impersonationAllowed(imp, impersonatorId, target) &&
+      tokenVersion(asv) === imp?.sessionVersion
+    );
+  }
+}
+
+/** Whether an impersonation token is still honoured. Admins may impersonate anyone; resellers only users they manage. */
+export function impersonationAllowed(
+  impersonator: { role: Role; status: string } | null,
+  impersonatorId: string,
+  target: { managerId: string | null },
+) {
+  if (!impersonator || impersonator.status !== 'ACTIVE') return false;
+  if (impersonator.role === 'ADMIN') return true;
+  // Chained "Logar como" (admin → reseller → client) keeps the admin as `imp`, handled above
+  return (
+    impersonator.role === 'RESELLER' && target.managerId === impersonatorId
+  );
 }

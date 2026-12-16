@@ -7,6 +7,7 @@ import {
   ForbiddenException,
   Get,
   HttpCode,
+  Logger,
   NotFoundException,
   Param,
   ParseUUIDPipe,
@@ -17,10 +18,19 @@ import {
 import { z } from 'zod';
 import { CurrentUser, Roles, type AuthUser } from '../common/auth';
 import { Scope } from '../common/scope';
+import { PerUser, RequestIp } from '../common/throttler';
+import { AuditService } from '../audit/audit.service';
+import {
+  claimRefusal,
+  hashClaimKey,
+  newClaimKey,
+  rotateClaimKeys,
+} from './claim';
 import { newPlateCode, normalizeUrl } from '../common/urls';
 import { ZodPipe, email, listQuery, paginate } from '../common/zod';
 import { Prisma } from '../generated/prisma/client';
-import { file } from '../pages/page.schema';
+import { file } from '../common/files';
+import { env } from '../env';
 import { PrismaService } from '../prisma.service';
 import { StatsService } from '../stats/stats.service';
 
@@ -64,12 +74,18 @@ const batchBody = z.object({
   google: z.boolean().default(false),
   art: file.nullish(),
   layout: layout.optional(),
+  /** Client the batch is made for: only they (or their manager) can activate its plates */
+  clientId: z.uuid().nullish(),
+  /** Activation key per plate, printed in its QR (?k=). Default on; false = legacy behaviour */
+  requireClaimKey: z.boolean().default(true),
 });
 const activateBody = z
   .object({
     link: link.optional(),
     page: z.string().trim().optional(),
     google: z.boolean().default(false),
+    /** `k` of the plate's QR, when its batch has activation keys */
+    claimKey: z.string().trim().max(128).optional(),
   })
   .refine(
     (b) => Boolean(b.link) !== Boolean(b.page),
@@ -122,10 +138,13 @@ const hitsOf = (p: ProductRow): Prisma.HitWhereInput => ({
 
 @Controller()
 export class PlatesController {
+  private readonly logger = new Logger(PlatesController.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly scope: Scope,
     private readonly stats: StatsService,
+    private readonly audit: AuditService,
   ) {}
 
   /** "Plaquinhas" (admin): creates `count` empty plates, returns their codes for printing. */
@@ -134,13 +153,18 @@ export class PlatesController {
   async createBatch(
     @CurrentUser() me: AuthUser,
     @Body(new ZodPipe(batchBody)) body: z.output<typeof batchBody>,
+    @RequestIp() ip: string | null,
   ) {
+    if (
+      body.clientId &&
+      !(await this.prisma.user.count({ where: { id: body.clientId } }))
+    )
+      throw new NotFoundException('Cliente do lote não encontrado.');
     const codes = new Set<string>();
     // Random codes; anything already taken is skipped and drawn again
     while (codes.size < body.count) {
-      const batch = Array.from(
-        { length: (body.count - codes.size) * 2 },
-        newPlateCode,
+      const batch = Array.from({ length: (body.count - codes.size) * 2 }, () =>
+        newPlateCode(env.PLATE_CODE_LENGTH),
       ).filter((c) => !codes.has(c));
       const taken = await this.prisma.plate.findMany({
         where: { code: { in: batch } },
@@ -150,6 +174,10 @@ export class PlatesController {
         if (codes.size < body.count && !taken.some((t) => t.code === code))
           codes.add(code);
     }
+    // One key per plate, shown once (printed in the QR); only its hash is kept
+    const claimKeys: Record<string, string> = {};
+    if (body.requireClaimKey)
+      for (const code of codes) claimKeys[code] = newClaimKey();
     // Batch and plates together: a failed batch leaves no log entry behind
     const batch = await this.prisma.$transaction(async (tx) => {
       const created = await tx.plateBatch.create({
@@ -161,10 +189,15 @@ export class PlatesController {
           art: body.art,
           layout: body.layout,
           createdById: me.id,
+          clientId: body.clientId ?? null,
         },
       });
       const { count } = await tx.plate.createMany({
-        data: [...codes].map((code) => ({ code, batchId: created.id })),
+        data: [...codes].map((code) => ({
+          code,
+          batchId: created.id,
+          claimKeyHash: claimKeys[code] ? hashClaimKey(claimKeys[code]) : null,
+        })),
         skipDuplicates: true,
       });
       if (count !== codes.size)
@@ -173,7 +206,19 @@ export class PlatesController {
         ); // a concurrent batch took one
       return created;
     });
-    return { batch, codes: [...codes] };
+    await this.audit.record({
+      action: 'PLATE_BATCH_CREATE',
+      actor: me,
+      targetType: 'PlateBatch',
+      targetId: batch.id,
+      ip,
+      meta: {
+        count: codes.size,
+        clientId: batch.clientId,
+        withClaimKeys: body.requireClaimKey,
+      },
+    });
+    return { batch, codes: [...codes], claimKeys };
   }
 
   /** "Plaquinhas" history (admin): every generation, newest first, with how many got activated. */
@@ -192,6 +237,8 @@ export class PlatesController {
           layout: true,
           createdAt: true,
           createdBy: { select: { name: true, email: true } },
+          clientId: true,
+          client: { select: { id: true, name: true, email: true } },
           order: { select: { id: true, stage: true } },
           _count: {
             select: { plates: { where: { activatedAt: { not: null } } } },
@@ -227,11 +274,14 @@ export class PlatesController {
         layout: true,
         createdAt: true,
         createdBy: { select: { name: true, email: true } },
+        clientId: true,
+        client: { select: { id: true, name: true, email: true } },
         plates: {
           orderBy: { code: 'asc' },
           select: {
             code: true,
             activatedAt: true,
+            claimKeyHash: true,
             owner: { select: { name: true, email: true } },
             page: { select: { slug: true, title: true } },
             link: true,
@@ -242,12 +292,51 @@ export class PlatesController {
     if (!batch) throw new NotFoundException('Lote não encontrado.');
     return {
       ...batch,
-      plates: batch.plates.map((p) => ({
+      // The key itself is never stored: only whether the plate needs one (its QR carries it)
+      plates: batch.plates.map(({ claimKeyHash, ...p }) => ({
         ...p,
         url: `${batch.baseUrl}/p/${p.code}`,
         status: p.activatedAt ? 'active' : 'empty',
+        hasClaimKey: Boolean(claimKeyHash),
       })),
     };
+  }
+
+  /**
+   * "Gerar novas chaves" (admin): new activation keys for the batch's empty plates, shown once, for reprinting
+   * after the generation screen is gone (keys are never stored in clear). Activated plates are never touched.
+   */
+  @Post('plates/batches/:id/rotate-claim-keys')
+  @Roles('ADMIN')
+  @HttpCode(200)
+  async rotateClaimKeys(
+    @CurrentUser() me: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @RequestIp() ip: string | null,
+  ) {
+    const claimKeys = await this.prisma.$transaction(
+      async (tx) => {
+        if (
+          !(await tx.plateBatch.findUnique({
+            where: { id },
+            select: { id: true },
+          }))
+        )
+          throw new NotFoundException('Lote não encontrado.');
+        return rotateClaimKeys(tx, id);
+      },
+      { timeout: 30_000 }, // one guarded update per plate (batches of up to 500)
+    );
+    const rotated = Object.keys(claimKeys).length;
+    await this.audit.record({
+      action: 'PLATE_BATCH_ROTATE_KEYS',
+      actor: me,
+      targetType: 'PlateBatch',
+      targetId: id,
+      ip,
+      meta: { rotated },
+    });
+    return { batchId: id, rotated, claimKeys };
   }
 
   /** "Excluir lote" (admin): the batch and its plates. Only while none is in use: a client's live plate is never deleted by accident. */
@@ -295,19 +384,45 @@ export class PlatesController {
 
   /** "Ativar produto" / "Configurar plaquinha": first setup of an empty plate, to a link or one of the caller's pages. */
   @Post('plates/:code/activate')
+  @PerUser(20) // activation claims an empty plate: no guessing codes in bulk
   async activate(
     @CurrentUser() me: AuthUser,
     @Param('code') raw: string,
     @Body(new ZodPipe(activateBody)) body: z.output<typeof activateBody>,
+    @RequestIp() ip: string | null,
   ) {
     const code = raw.toUpperCase();
     const plate = await this.prisma.plate.findUnique({
       where: { code },
-      include: { batch: { select: { google: true } } },
+      include: {
+        batch: {
+          select: {
+            google: true,
+            clientId: true,
+            client: { select: { managerId: true } },
+          },
+        },
+      },
     });
-    if (!plate) throw new NotFoundException('Código não encontrado.');
+    if (!plate) {
+      this.logger.warn(`activate: unknown code from user=${me.id}`);
+      throw new NotFoundException('Código não encontrado.');
+    }
     if (plate.activatedAt)
       throw new ConflictException('Esta plaquinha já foi configurada.');
+    const refusal = claimRefusal(
+      me,
+      plate,
+      plate.batch && {
+        clientId: plate.batch.clientId,
+        clientManagerId: plate.batch.client?.managerId ?? null,
+      },
+      body.claimKey,
+    );
+    if (refusal) {
+      this.logger.warn(`activate: refused code=${code} user=${me.id}`);
+      throw new ForbiddenException(refusal);
+    }
     const googleOnly = plate.batch?.google ?? false;
     if (googleOnly && body.page) throw new BadRequestException(GOOGLE_ONLY);
 
@@ -332,6 +447,14 @@ export class PlatesController {
     });
     if (!count)
       throw new ConflictException('Esta plaquinha já foi configurada.');
+    await this.audit.record({
+      action: 'PLATE_ACTIVATE',
+      actor: me,
+      targetType: 'Plate',
+      targetId: code,
+      ip,
+      meta: { to: pageId ? 'page' : 'link' },
+    });
     return view(
       await this.prisma.plate.findUniqueOrThrow({
         where: { code },
@@ -377,6 +500,7 @@ export class PlatesController {
   }
 
   @Patch('products/:code')
+  @PerUser(30)
   async update(
     @CurrentUser() me: AuthUser,
     @Param('code') code: string,
@@ -406,10 +530,7 @@ export class PlatesController {
       const { ids, missing } = await this.scope.userIds(
         body.users.filter((e) => e !== plate.owner?.email),
       );
-      if (missing.length)
-        throw new BadRequestException(
-          `Usuário não encontrado: ${missing.join(', ')}.`,
-        );
+      if (missing.length) throw this.scope.unknownEmails(me, missing);
       access = { deleteMany: {}, create: ids.map((userId) => ({ userId })) };
     }
     const updated = await this.prisma.plate.update({

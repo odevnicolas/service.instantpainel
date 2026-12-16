@@ -3,6 +3,7 @@ import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma.service';
 
 const DAY = 86_400_000;
+const IN_CHUNK = 5000;
 const TZ = 'America/Sao_Paulo';
 // ponytail: fixed UTC-3 for day boundaries (Brazil dropped DST in 2019); use a tz library if that ever changes
 const OFFSET = '-03:00';
@@ -53,19 +54,24 @@ export class StatsService {
   /** Hits per plate in the current and previous period (plates with no hits are left out). */
   async counts(codes: string[], days: number) {
     const { start, previousStart } = this.period(days);
-    const group = (gte: Date, lt?: Date) =>
-      this.prisma.hit.groupBy({
-        by: ['plateCode'],
-        where: { plateCode: { in: codes }, createdAt: { gte, lt } },
-        _count: true,
-      });
-    const [current, previous] = await Promise.all([
-      group(start),
-      group(previousStart, start),
-    ]);
-    return {
-      current: new Map(current.map((g) => [g.plateCode, g._count])),
-      previous: new Map(previous.map((g) => [g.plateCode, g._count])),
-    };
+    const current = new Map<string | null, number>();
+    const previous = new Map<string | null, number>();
+    // `IN (...)` in chunks: Postgres takes at most 65535 bind parameters per query
+    for (let i = 0; i < codes.length; i += IN_CHUNK) {
+      const chunk = codes.slice(i, i + IN_CHUNK);
+      const group = (gte: Date, lt?: Date) =>
+        this.prisma.hit.groupBy({
+          by: ['plateCode'],
+          where: { plateCode: { in: chunk }, createdAt: { gte, lt } },
+          _count: true,
+        });
+      const [now, before] = await Promise.all([
+        group(start),
+        group(previousStart, start),
+      ]);
+      for (const g of now) current.set(g.plateCode, g._count);
+      for (const g of before) previous.set(g.plateCode, g._count);
+    }
+    return { current, previous };
   }
 }

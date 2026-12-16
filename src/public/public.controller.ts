@@ -11,16 +11,26 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { Public } from '../common/auth';
+import { PerClient, TrustedClientIp } from '../common/throttler';
 import { env } from '../env';
 import { brasiliaNow, isOpen, type Hours } from '../menus/hours';
 import { today } from '../menus/menu.schema';
 import { PrismaService } from '../prisma.service';
+import { setupUrl } from '../plates/claim';
+import { HitDedupe } from './hit-dedupe';
 
 /** No login: what plates (QR/NFC) and the public links frontend call. */
 @Public()
 @Controller()
 export class PublicController {
+  private readonly hits = new HitDedupe();
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Whether this access should be counted (repeats of a known client within 30 s aren't). */
+  private counts(client: string | undefined, key: string) {
+    return !client || this.hits.first(`${client}|${key}`);
+  }
 
   /**
    * Target of every plate: counts the access and redirects to the linked page, the plate's own link,
@@ -28,7 +38,12 @@ export class PublicController {
    * The painel's /p/[id] route forwards here, so printed QR codes keep pointing at the painel domain.
    */
   @Get('r/:code')
-  async redirect(@Param('code') raw: string, @Res() res: Response) {
+  async redirect(
+    @Param('code') raw: string,
+    @Res() res: Response,
+    @Query('k') k?: unknown,
+    @TrustedClientIp() client?: string,
+  ) {
     const code = raw.toUpperCase();
     const plate = await this.prisma.plate.findUnique({
       where: { code },
@@ -47,24 +62,31 @@ export class PublicController {
       : plate.page
         ? `${env.LINKS_URL}/${plate.page.slug}?via=placa` // counted here: the links page must not count it again as a direct visit
         : plate.link;
-    if (!target) return res.redirect(302, `${env.APP_URL}/configurar/${code}`);
+    // Empty plate: to the setup screen, with the QR's activation key (?k=) when it carried a valid one
+    if (!target) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.redirect(302, setupUrl(env.APP_URL, code, k));
+    }
 
-    // ponytail: every request counts (no bot or repeat filtering); dedupe by IP/time window if numbers look inflated
-    await this.prisma.hit.create({
-      data: { plateCode: code, pageId: plate.page?.id },
-    });
+    // ponytail: no bot filtering; repeats of a known client within 30 s count once (see HitDedupe)
+    if (this.counts(client, `r:${code}`))
+      await this.prisma.hit.create({
+        data: { plateCode: code, pageId: plate.page?.id },
+      });
     res.setHeader('Cache-Control', 'no-store'); // each scan must reach us to be counted
     return res.redirect(302, target);
   }
 
   /** Plate status for "Ativar produto" / "Configurar plaquinha". */
   @Get('public/plates/:code')
+  @PerClient(30) // tells empty plates from active ones: no scanning the code space
   async plate(@Param('code') raw: string) {
     const plate = await this.prisma.plate.findUnique({
       where: { code: raw.toUpperCase() },
       select: {
         code: true,
         activatedAt: true,
+        claimKeyHash: true,
         batch: { select: { google: true } },
       },
     });
@@ -74,13 +96,19 @@ export class PublicController {
       status: plate.activatedAt ? 'active' : 'empty',
       /** Google review plate: activation only offers the review link */
       google: plate.batch?.google ?? false,
+      /** Activation needs the key printed in the plate's QR (?k=) */
+      requiresClaimKey: Boolean(plate.claimKeyHash),
     };
   }
 
   /** Direct visit to a page's link (not through a plate): the links frontend reports it after rendering. */
   @Post('public/pages/:slug/hits')
   @HttpCode(204)
-  async pageHit(@Param('slug') slug: string, @Headers('user-agent') ua = '') {
+  async pageHit(
+    @Param('slug') slug: string,
+    @Headers('user-agent') ua = '',
+    @TrustedClientIp() client?: string,
+  ) {
     // Link previews (WhatsApp, Facebook, search engines) fetch the page too; they aren't people
     if (
       /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegram|headless/i.test(
@@ -93,7 +121,8 @@ export class PublicController {
       select: { id: true },
     });
     if (!page) throw new NotFoundException('Página não encontrada.');
-    await this.prisma.hit.create({ data: { pageId: page.id } });
+    if (this.counts(client, `l:${page.id}`))
+      await this.prisma.hit.create({ data: { pageId: page.id } });
   }
 
   /** What the public links frontend renders (LinkPage without the access list). */

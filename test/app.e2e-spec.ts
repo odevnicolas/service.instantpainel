@@ -179,6 +179,7 @@ describe('InstantPainel API (e2e)', () => {
           name: 'Pizzaria',
           count: 3,
           baseUrl: 'https://painel.teste.com/',
+          requireClaimKey: false, // legacy plates: no activation key (keyed batches: see the claim key test)
         })
         .expect(201)
     ).body.codes;
@@ -245,6 +246,20 @@ describe('InstantPainel API (e2e)', () => {
       .set(as('reseller'))
       .send(bad)
       .expect(400);
+    // Names are always the UUIDs /uploads hands out; a path that normalizes elsewhere (%2e%2e) is rejected
+    await request(http)
+      .post('/pages')
+      .set(as('reseller'))
+      .send(
+        page('bella', {
+          logo: {
+            src: `${env.PUBLIC_URL}/uploads/%2e%2e/r/ABCD`,
+            shape: 'circle',
+            size: 50,
+          },
+        }),
+      )
+      .expect(400);
     await request(http)
       .post('/pages')
       .set(as('reseller'))
@@ -258,7 +273,7 @@ describe('InstantPainel API (e2e)', () => {
         page('bella', {
           users: [users.client.email],
           logo: {
-            src: `${env.PUBLIC_URL}/uploads/logo.png`,
+            src: `${env.PUBLIC_URL}/uploads/00000000-0000-4000-8000-000000000000.png`,
             shape: 'circle',
             size: 50,
           },
@@ -482,6 +497,74 @@ describe('InstantPainel API (e2e)', () => {
     ).toBe(1);
   });
 
+  it('protects keyed batches: activation needs the QR key, and client batches their client', async () => {
+    const { codes: keyed, claimKeys } = (
+      await request(http)
+        .post('/plates')
+        .set(as('admin'))
+        .send({ name: 'Chave', count: 2, baseUrl: 'https://painel.teste.com' })
+        .expect(201)
+    ).body as { codes: string[]; claimKeys: Record<string, string> };
+    const [k1, k2] = keyed;
+    expect(claimKeys[k1]).toMatch(/^[A-Za-z0-9_-]{16}$/);
+    expect(
+      (await request(http).get(`/public/plates/${k1}`).expect(200)).body,
+    ).toMatchObject({ status: 'empty', requiresClaimKey: true });
+    // The scan keeps the key on its way to the setup screen
+    expect(
+      (await request(http).get(`/r/${k1}?k=${claimKeys[k1]}`).expect(302))
+        .headers.location,
+    ).toBe(`${env.APP_URL}/configurar/${k1}?k=${claimKeys[k1]}`);
+    await request(http)
+      .post(`/plates/${k1}/activate`)
+      .set(as('client'))
+      .send({ link: 'loja.com' })
+      .expect(403);
+    await request(http)
+      .post(`/plates/${k1}/activate`)
+      .set(as('client'))
+      .send({ link: 'loja.com', claimKey: claimKeys[k2] })
+      .expect(403);
+    await request(http)
+      .post(`/plates/${k1}/activate`)
+      .set(as('client'))
+      .send({ link: 'loja.com', claimKey: claimKeys[k1] })
+      .expect(201);
+    await request(http)
+      .post(`/products/${k1}/reset`)
+      .set(as('client'))
+      .expect(201);
+
+    // A batch made for the client: listed with its client; the key flag never exposes the hash
+    const forClient = (
+      await request(http)
+        .post('/plates')
+        .set(as('admin'))
+        .send({
+          name: 'Do cliente',
+          count: 1,
+          baseUrl: 'https://painel.teste.com',
+          clientId: users.client.id,
+          requireClaimKey: false,
+        })
+        .expect(201)
+    ).body as { codes: string[]; batch: { id: string } };
+    const [c1] = forClient.codes;
+    const detail = (
+      await request(http)
+        .get(`/plates/batches/${forClient.batch.id}`)
+        .set(as('admin'))
+        .expect(200)
+    ).body;
+    expect(detail.client).toMatchObject({ id: users.client.id });
+    expect(detail.plates[0]).toMatchObject({ hasClaimKey: false });
+    expect(detail.plates[0].claimKeyHash).toBeUndefined();
+
+    // Clean up so the counts in the next tests don't change
+    for (const code of [...keyed, c1])
+      await request(http).delete(`/plates/${code}`).set(as('admin'));
+  });
+
   it('keeps Google batches on Google: no page, always flagged as Google', async () => {
     const {
       codes: [g],
@@ -495,6 +578,7 @@ describe('InstantPainel API (e2e)', () => {
           count: 1,
           baseUrl: 'https://painel.teste.com',
           google: true,
+          requireClaimKey: false,
         })
         .expect(201)
     ).body;

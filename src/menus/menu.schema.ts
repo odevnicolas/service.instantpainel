@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { plateCode } from '../common/urls';
-import { file } from '../pages/page.schema';
+import { file } from '../common/files';
 
 // Mirror of the Menu contract in cardapio-front (app/cardapios/types.ts). Keep both in sync.
 
@@ -117,19 +117,36 @@ export const menuSchema = z.object({
 });
 export type MenuBody = z.output<typeof menuSchema>;
 
+/** How far ahead a reservation may be made: past dates or far-off ones would hold the plate on the menu. */
+export const RESERVATION_MAX_DAYS = 366;
+
 export const reservationSchema = z.object({
   /** Plate code (or its URL, …/p/GZPZ) */
   table: z
     .string()
+    .max(200)
     .transform((v) => plateCode(v) ?? '')
     .refine(Boolean, 'Informe o código da plaquinha (ex.: GZPZ).'),
-  date: z.iso.date('Data inválida.'),
+  date: z.iso
+    .date('Data inválida.')
+    .refine(
+      (d) => reservationDateAllowed(d),
+      `A data deve ser de hoje até ${RESERVATION_MAX_DAYS} dias à frente.`,
+    ),
   name: text(100).min(1, 'Informe o nome do aniversariante.'),
   message: text(500).min(1, 'Escreva a mensagem.'),
 });
 
 /** "2026-12-11" in Brasília: the day reservations are matched against. */
-export const today = () =>
+export const today = (now = new Date()) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(
-    new Date(),
+    now,
   );
+
+/** "YYYY-MM-DD" from today (Brasília) up to RESERVATION_MAX_DAYS ahead. */
+export function reservationDateAllowed(date: string, now = new Date()) {
+  const first = today(now);
+  const last = new Date(`${first}T00:00:00Z`);
+  last.setUTCDate(last.getUTCDate() + RESERVATION_MAX_DAYS);
+  return date >= first && date <= last.toISOString().slice(0, 10);
+}

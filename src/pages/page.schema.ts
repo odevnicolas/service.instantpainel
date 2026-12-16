@@ -1,8 +1,8 @@
 import sanitizeHtml from 'sanitize-html';
 import { z } from 'zod';
 import { email } from '../common/zod';
+import { file } from '../common/files';
 import { isHttpUrl, youtubeId } from '../common/urls';
-import { env } from '../env';
 
 // Mirror of the painel's LinkPage contract (instantpainel: app/painel/_pagina/config.ts). Keep both in sync.
 
@@ -12,14 +12,6 @@ const url = z
   .max(2000)
   .refine(isHttpUrl, 'Endereço inválido: use um link http(s) completo.');
 const optionalUrl = z.union([z.literal(''), url]);
-/** Logo, background, PDF and images: only files uploaded here first (POST /uploads); local blob: or third-party URLs are rejected. */
-export const file = z
-  .string()
-  .trim()
-  .refine(
-    (v) => v.startsWith(`${env.PUBLIC_URL}/uploads/`) && !v.includes('..'),
-    'Envie o arquivo pelo painel antes de salvar.',
-  );
 const optionalFile = z.union([z.literal(''), file]);
 const text = (max: number) => z.string().trim().max(max);
 const label = text(80).min(1, 'Informe o texto do botão.');
@@ -101,6 +93,34 @@ const sanitizeSubtitle = (html: string) =>
       '*': { color: [/^#[0-9a-f]{3,8}$/i, /^rgba?\(\s*[\d.\s,%]+\)$/i] },
     },
   });
+
+/**
+ * Slugs that read like the platform's own screens (`/l/admin`, `/c/login`…): refused for NEW pages and menus,
+ * or when a slug changes. Existing ones keep saving.
+ */
+export const RESERVED_SLUGS = new Set([
+  'admin',
+  'api',
+  'login',
+  'logout',
+  'painel',
+  'erp',
+  'configurar',
+  'ativar',
+  'p',
+  'r',
+  'l',
+  'c',
+  'cardapios',
+  'uploads',
+  'public',
+  'me',
+  'suporte',
+  'instant',
+  'instantpainel',
+]);
+export const RESERVED_SLUG_MESSAGE =
+  'Este link é reservado pelo sistema. Escolha outro.';
 
 export const pageSchema = z.object({
   slug: z
